@@ -502,12 +502,13 @@ async def search(query: str) -> dict:
         # MusicBrainz may not know the artist you mean (it missed the Danish "Omar"); Deezer lists
         # several of the same name. Show them all and let the user pick, never guess.
         named = [a for a in artists if sim(a["name"], query) >= 0.9][:3]
-        mb_titles = []
-        for a in named:
+        async def titles_of(a: dict) -> list[str]:
             try:
-                mb_titles.append([d["title"] for d in await c.discography(a["id"], 100)])
+                return [d["title"] for d in await c.discography(a["id"], 100)]
             except CatalogError:
-                mb_titles.append([])
+                return []
+
+        mb_titles = list(await asyncio.gather(*[titles_of(a) for a in named]))
         extra, photos = await deezer.client.candidates(query, mb_titles)
         for i, pic in photos.items():
             if pic and not named[i].get("image"):

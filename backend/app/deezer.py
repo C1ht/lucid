@@ -193,8 +193,8 @@ class Deezer:
                 if sim(c.get("name", ""), name) >= 0.9 and (c.get("nb_fan") or 0) >= 50
             ][:5]
             extra, photos = [], {}
-            for c in notable:
-                albums = await self._paged(f"/artist/{c['id']}/albums", 100)
+            all_albums = await asyncio.gather(*[self._paged(f"/artist/{c['id']}/albums", 100) for c in notable])
+            for c, albums in zip(notable, all_albums):
                 titles = [a.get("title", "") for a in albums]
                 owner = next((i for i, mb in enumerate(mb_titles) if overlap(titles, mb)), None)
                 pic = c.get("picture_medium")

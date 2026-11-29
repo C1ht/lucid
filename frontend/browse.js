@@ -751,13 +751,26 @@
     qs("browse-toolbar").hidden = true;
     const enc = encodeURIComponent(q);
     const viaSpotify = spotifyActive();
+    const plainP = api(`/api/browse/search?q=${enc}`);
+    plainP.catch(() => {}); // handled where it's used
+    let settled = false;
+    if (viaSpotify) {
+      // The catalogue check (identifying the artist, cross-checking releases) can take a while.
+      // Show the download source's own results as soon as they arrive, then swap in the checked ones.
+      plainP.then((fast) => {
+        if (settled || mine !== state.reqId) return;
+        state.results = { ...fast, youtube: [], errors: ["Still checking these against the catalogue to hide fake releases. They'll be replaced in a moment."] };
+        state.filter = "all";
+        renderResults();
+      }).catch(() => {});
+    }
     const catalogue = async () => {
-      if (!viaSpotify) return api(`/api/browse/search?q=${enc}`);
+      if (!viaSpotify) return plainP;
       try {
         return await api(`/api/browse/spotify?q=${enc}`);
       } catch (err) {
-        // Spotify trouble shouldn't break search: fall back to plain Qobuz and say so.
-        const plain = await api(`/api/browse/search?q=${enc}`);
+        // Catalogue trouble shouldn't break search: fall back to plain results and say so.
+        const plain = { ...(await plainP) };
         plain.errors = [`Catalogue: ${err.message} Showing unfiltered ${dl()} results.`];
         return plain;
       }
@@ -766,6 +779,7 @@
       catalogue(),
       ytEnabled() ? api(`/api/browse/youtube?q=${enc}`) : Promise.resolve({ items: [] }),
     ]);
+    settled = true;
     if (mine !== state.reqId) return;
     if (qobuz.status === "rejected" && (yt.status === "rejected" || !yt.value.items.length)) {
       state.results = null;
