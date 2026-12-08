@@ -8,16 +8,24 @@ discography, so a same-name artist is never used.
 """
 
 import asyncio
+import collections
+import json
 import time
-from typing import Any, Optional
+from typing import Any, Awaitable, Optional
 
 import httpx
 
 from .catalog_base import MATCH_THRESHOLD, CatalogError, norm, sim
+from .paths import CONFIG_DIR
 
 API = "https://api.deezer.com"
 PREFIX = "dz:"
 CACHE_TTL = 6 * 3600
+# Deezer's public API allows 50 requests per 5 seconds and answers "Quota limit exceeded" past
+# that. Let a burst of requests through at once and only wait when the window is used up.
+QUOTA, QUOTA_WINDOW = 45, 5.0
+ISRC_CACHE_PATH = CONFIG_DIR / "deezer_isrc.json"
+ISRC_CACHE_MAX = 50_000
 
 
 def overlap(dz_titles: list[str], mb_titles: list[str]) -> bool:
@@ -32,9 +40,37 @@ def overlap(dz_titles: list[str], mb_titles: list[str]) -> bool:
 class Deezer:
     def __init__(self) -> None:
         self._cache: dict[str, tuple[float, Any]] = {}
-        self._gate = asyncio.Semaphore(4)  # Deezer allows ~50 requests per 5 s
+        self._gate = asyncio.Semaphore(8)
         self._pace = asyncio.Lock()
-        self._next = 0.0
+        self._starts: collections.deque[float] = collections.deque()
+        self._http: Optional[httpx.AsyncClient] = None
+        self._http_loop: Optional[asyncio.AbstractEventLoop] = None
+        # An album's first-track ISRC never changes, so these are kept for good (and on disk):
+        # checking an artist's releases is then only slow the first time.
+        self._isrcs: Optional[dict[str, str]] = None
+        self._isrc_save: Optional[asyncio.TimerHandle] = None
+
+    def _client(self) -> httpx.AsyncClient:
+        """One kept-alive connection pool, so requests don't each pay a new TLS handshake."""
+        loop = asyncio.get_running_loop()
+        if self._http is None or self._http_loop is not loop:
+            self._http = httpx.AsyncClient(
+                timeout=20, limits=httpx.Limits(max_connections=8, max_keepalive_connections=8)
+            )
+            self._http_loop = loop
+        return self._http
+
+    async def _slot(self) -> None:
+        """Wait until starting another request keeps us inside Deezer's quota."""
+        async with self._pace:
+            while True:
+                now = time.monotonic()
+                while self._starts and now - self._starts[0] >= QUOTA_WINDOW:
+                    self._starts.popleft()
+                if len(self._starts) < QUOTA:
+                    self._starts.append(now)
+                    return
+                await asyncio.sleep(QUOTA_WINDOW - (now - self._starts[0]) + 0.02)
 
     async def get(self, path: str, params: Optional[dict] = None) -> dict:
         ck = f"{path}?{sorted((params or {}).items())}"
@@ -42,22 +78,17 @@ class Deezer:
         if hit and time.monotonic() - hit[0] < CACHE_TTL:
             return hit[1]
         async with self._gate:
-            async with self._pace:  # start requests ~9/s apart so bulk lookups stay under the quota
-                wait = self._next - time.monotonic()
-                self._next = max(self._next, time.monotonic()) + 0.11
-            if wait > 0:
-                await asyncio.sleep(wait)
+            await self._slot()
             try:
-                async with httpx.AsyncClient(timeout=20) as http:
-                    r = await http.get(f"{API}{path}", params=params)
+                r = await self._client().get(f"{API}{path}", params=params)
                 data = r.json()
             except (httpx.HTTPError, ValueError) as exc:
                 raise CatalogError(f"Couldn't reach Deezer ({type(exc).__name__}).") from exc
         if isinstance(data, dict) and "error" in data:
             raise CatalogError("Deezer didn't have that.")
         self._cache[ck] = (time.monotonic(), data)
-        if len(self._cache) > 400:
-            for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
+        if len(self._cache) > 1500:
+            for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:300]:
                 self._cache.pop(k, None)
         return data
 
@@ -144,17 +175,47 @@ class Deezer:
     async def track(self, track_id: str) -> dict:
         return self._track(await self.get(f"/track/{track_id}"))
 
+    def _isrc_store(self) -> dict[str, str]:
+        if self._isrcs is None:
+            try:
+                loaded = json.loads(ISRC_CACHE_PATH.read_text())
+                self._isrcs = {str(k): str(v) for k, v in loaded.items()} if isinstance(loaded, dict) else {}
+            except (OSError, ValueError):
+                self._isrcs = {}
+        return self._isrcs
+
+    def _save_isrcs(self) -> None:
+        self._isrc_save = None
+        store = self._isrc_store()
+        if len(store) > ISRC_CACHE_MAX:  # dicts keep insertion order: drop the oldest
+            for k in list(store)[: len(store) - ISRC_CACHE_MAX]:
+                del store[k]
+        try:
+            tmp = ISRC_CACHE_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(store, separators=(",", ":")))
+            tmp.replace(ISRC_CACHE_PATH)
+        except OSError:
+            pass  # only a cache; it still works in memory
+
     async def isrc(self, album_id: str) -> Optional[str]:
         """The ISRC of an album's first track. The code starts with the country and the rights
         holder, so it tells a label's own releases from a same-name artist's."""
+        store = self._isrc_store()
+        if album_id in store:
+            return store[album_id] or None
         for attempt in (0, 1):
             try:
                 rows = (await self.get(f"/album/{album_id}/tracks", {"limit": 1})).get("data") or []
-                return (rows[0].get("isrc") or None) if rows else None
             except CatalogError:
                 if attempt:
-                    return None
+                    return None  # not remembered: it may work next time
                 await asyncio.sleep(1.5)  # most likely the quota; try once more
+                continue
+            code = (rows[0].get("isrc") or "") if rows else ""
+            store[album_id] = code
+            if self._isrc_save is None:
+                self._isrc_save = asyncio.get_running_loop().call_later(3, self._save_isrcs)
+            return code or None
         return None
 
     async def discography(self, artist_id: str, limit: int = 300, artist: Optional[dict] = None) -> list[dict]:
@@ -180,12 +241,14 @@ class Deezer:
             "sub": f"{a.get('nb_album')} releases" if a.get("nb_album") else "",
         }
 
-    async def candidates(self, name: str, mb_titles: list[list[str]]) -> tuple[list[dict], dict[int, str]]:
+    async def candidates(self, name: str, mb_titles: Awaitable[list[list[str]]]) -> tuple[list[dict], dict[int, str]]:
         """Notable Deezer artists with this name that MusicBrainz doesn't account for.
 
         Returns (artist cards for Deezer-only artists, {index of MB artist: Deezer photo}).
         A Deezer artist whose albums overlap one of the MusicBrainz artists' (`mb_titles`) is
-        that same artist, so it only lends its photo. Tiny same-name accounts are ignored."""
+        that same artist, so it only lends its photo. Tiny same-name accounts are ignored.
+        `mb_titles` is awaited alongside the Deezer lookups, so the two run at the same time."""
+        mb_task = asyncio.ensure_future(mb_titles)
         try:
             found = (await self.get("/search/artist", {"q": name, "limit": 10})).get("data") or []
             notable = [
@@ -194,9 +257,10 @@ class Deezer:
             ][:5]
             extra, photos = [], {}
             all_albums = await asyncio.gather(*[self._paged(f"/artist/{c['id']}/albums", 100) for c in notable])
+            titles_by_mb = await mb_task
             for c, albums in zip(notable, all_albums):
                 titles = [a.get("title", "") for a in albums]
-                owner = next((i for i, mb in enumerate(mb_titles) if overlap(titles, mb)), None)
+                owner = next((i for i, mb in enumerate(titles_by_mb) if overlap(titles, mb)), None)
                 pic = c.get("picture_medium")
                 pic = pic if pic and "/images/artist//" not in pic else None
                 if owner is not None:
@@ -209,6 +273,7 @@ class Deezer:
                 extra.append({"p": PREFIX, "id": str(c["id"]), "name": c["name"], "sub": sub, "image": pic, "popularity": c.get("nb_fan") or 0})
             return extra, photos
         except CatalogError:
+            await mb_task  # the caller's lookup still finishes (and isn't left unawaited)
             return [], {}
 
     # ---- matching a MusicBrainz artist to its Deezer artist ----
@@ -219,10 +284,12 @@ class Deezer:
         if not titles:
             return None
         try:
-            found = (await self.get("/search/artist", {"q": name, "limit": 6})).get("data") or []
+            # Same request as candidates() makes, so a search has usually cached it already.
+            found = (await self.get("/search/artist", {"q": name, "limit": 10})).get("data") or []
+            found = [c for c in found if sim(c.get("name", ""), name) >= 0.9][:4]
+            all_albums = await asyncio.gather(*[self._paged(f"/artist/{c['id']}/albums", 100) for c in found])
             best, best_score = None, 0
-            for cand in [c for c in found if sim(c.get("name", ""), name) >= 0.9][:4]:
-                albums = await self._paged(f"/artist/{cand['id']}/albums", 100)
+            for cand, albums in zip(found, all_albums):
                 dz_titles = [a.get("title", "") for a in albums]
                 if not overlap(dz_titles, titles):
                     continue

@@ -508,8 +508,11 @@ async def search(query: str) -> dict:
             except CatalogError:
                 return []
 
-        mb_titles = list(await asyncio.gather(*[titles_of(a) for a in named]))
-        extra, photos = await deezer.client.candidates(query, mb_titles)
+        async def all_titles() -> list[list[str]]:
+            return list(await asyncio.gather(*[titles_of(a) for a in named]))
+
+        # Deezer's same-name lookups run while MusicBrainz (one request a second) lists titles.
+        extra, photos = await deezer.client.candidates(query, all_titles())
         for i, pic in photos.items():
             if pic and not named[i].get("image"):
                 named[i]["image"] = pic
@@ -518,7 +521,7 @@ async def search(query: str) -> dict:
             if lead:  # another notable artist shares the name: not one clear match any more
                 lead, albums, tracks = None, [], []
     if lead:
-        albums = await full_discography(lead["p"] + lead["id"], 60)
+        albums = await full_discography(lead["p"] + lead["id"], 60, name=lead["name"])
     return {
         "query": query,
         "albums": _dedupe([album_card(a) for a in albums]),
@@ -887,15 +890,18 @@ async def verify_deezer(dz: list[dict], trusted_titles: list[str], judge: Option
 _disco_cache: dict[tuple, tuple[float, list[dict]]] = {}
 
 
-async def full_discography(item_id: str, limit: int = DISCOGRAPHY_ALL, judge: Optional[list[str]] = None) -> list[dict]:
+async def full_discography(
+    item_id: str, limit: int = DISCOGRAPHY_ALL, judge: Optional[list[str]] = None, name: Optional[str] = None
+) -> list[dict]:
     """Cached for 30 minutes (the cross-checking is slow). With `judge` (release titles), Deezer
     releases are only ISRC-checked when they match one of those titles; the rest are left
-    unchecked, which suits filtering a Qobuz page where only its titles matter."""
+    unchecked, which suits filtering a Qobuz page where only its titles matter. Pass the
+    artist's `name` when it's known; otherwise the full artist details are fetched for it."""
     key = (item_id, limit)
     hit = _disco_cache.get(key)
     if hit and time.monotonic() - hit[0] < 1800 and (judge is None or hit[1] is not None):
         return [dict(a) for a in hit[1]]
-    out = await _full_discography(item_id, limit, judge)
+    out = await _full_discography(item_id, limit, judge, name)
     if judge is None:  # only a complete check is worth keeping for the next caller
         _disco_cache[key] = (time.monotonic(), out)
         if len(_disco_cache) > 60:
@@ -903,7 +909,7 @@ async def full_discography(item_id: str, limit: int = DISCOGRAPHY_ALL, judge: Op
     return [dict(a) for a in out]
 
 
-async def _full_discography(item_id: str, limit: int, judge: Optional[list[str]]) -> list[dict]:
+async def _full_discography(item_id: str, limit: int, judge: Optional[list[str]], name: Optional[str] = None) -> list[dict]:
     """The catalogue's releases for an artist, cross-checked and extended with Deezer's.
 
     MusicBrainz is open to anyone, and AI-generated uploads do end up in it, so a recent
@@ -911,18 +917,19 @@ async def _full_discography(item_id: str, limit: int, judge: Optional[list[str]]
     listening) is marked `verified: False`. Releases only Deezer lists are added; Deezer alone is trusted because its
     artist was matched on overlapping albums."""
     if item_id.startswith("dz:"):
-        name = (await _artist_meta(item_id))["name"]
+        name = name or (await _artist_meta(item_id))["name"]
         return await deezer.client.discography(raw(item_id), limit, {"id": raw(item_id), "name": name})
     base = [dict(a) for a in await _client_for(item_id).discography(raw(item_id), limit)]
     if item_id.startswith("mb:") and config_store.load_settings().catalog.include_deezer:
         try:
-            name = (await _artist_meta(item_id))["name"]
+            name = name or (await _artist_meta(item_id))["name"]
             dz = await deezer.client.releases_for(name, base)
         except CatalogError:
             dz = None
         if dz is not None:
-            plays = await lastfm.top_albums(raw(item_id))
-            await verify_deezer(dz, [a["title"] for a in base], judge)
+            plays, _ = await asyncio.gather(
+                lastfm.top_albums(raw(item_id)), verify_deezer(dz, [a["title"] for a in base], judge)
+            )
             trusted = [a["title"] for a in dz if a["verified"]] + [t for t, n in plays.values() if n >= lastfm.VOUCH_PLAYS]
             for a in base:
                 a["verified"] = _pre_ai(a) or any(sim(a["title"], t) >= MATCH_THRESHOLD for t in trusted)

@@ -52,6 +52,16 @@ class MusicBrainz:
         self._lock = asyncio.Lock()
         self._last = 0.0
         self._cache: dict[str, tuple[float, Any]] = {}
+        self._http: Optional[httpx.AsyncClient] = None
+        self._http_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _client(self) -> httpx.AsyncClient:
+        """One kept-alive connection, so requests don't each pay a new TLS handshake."""
+        loop = asyncio.get_running_loop()
+        if self._http is None or self._http_loop is not loop:
+            self._http = httpx.AsyncClient(timeout=25, headers={"User-Agent": UA})
+            self._http_loop = loop
+        return self._http
 
     async def get(self, path: str, params: Optional[dict] = None) -> dict:
         params = {**(params or {}), "fmt": "json"}
@@ -64,16 +74,16 @@ class MusicBrainz:
             if hit and time.monotonic() - hit[0] < CACHE_TTL:
                 return hit[1]
             for attempt in range(4):
+                # MusicBrainz allows one request a second: space the starts, not the gaps between
+                # one answer and the next request (that wasted a whole round trip each time).
                 wait = self._last + 1.1 - time.monotonic()
                 if wait > 0:
                     await asyncio.sleep(wait)
+                self._last = time.monotonic()
                 try:
-                    async with httpx.AsyncClient(timeout=25, headers={"User-Agent": UA}) as http:
-                        r = await http.get(f"{API}{path}", params=params)
+                    r = await self._client().get(f"{API}{path}", params=params)
                 except httpx.HTTPError as exc:
                     raise CatalogError(f"Couldn't reach MusicBrainz ({type(exc).__name__}).") from exc
-                finally:
-                    self._last = time.monotonic()
                 if r.status_code in (429, 503):
                     await asyncio.sleep(2 * (attempt + 1))  # asked to slow down
                     continue
