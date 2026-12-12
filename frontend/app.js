@@ -104,8 +104,13 @@ function drawJobs() {
     const log = el.querySelector(".job-log");
     if (log) scrolls.set(el.dataset.job, { top: log.scrollTop, end: log.scrollTop + log.clientHeight >= log.scrollHeight - 4 });
   }
+  // Rebuild off-screen and swap in one go: emptying the live list first (and then reading log
+  // positions while it was half rebuilt) shrank the page for a moment, which threw the queue
+  // page's own scroll position back to the top on every update.
+  const page = document.querySelector(".content");
+  const pageTop = page.scrollTop;
+  const rows = document.createDocumentFragment();
   qs("job-empty").hidden = jobOrder.length > 0;
-  list.innerHTML = "";
   for (const id of jobOrder) {
     const job = jobs.get(id);
     if (!job) continue;
@@ -147,9 +152,13 @@ function drawJobs() {
     row.querySelector("[data-delete]")?.addEventListener("click", () => confirmDelete(job));
     row.querySelector("[data-cancel]")?.addEventListener("click", () => cancelJob(job));
     row.querySelector("[data-again]")?.addEventListener("click", (e) => downloadAgain(job, e.currentTarget));
-    list.appendChild(row);
+    rows.appendChild(row);
+  }
+  list.replaceChildren(rows);
+  page.scrollTop = pageTop;
+  for (const row of list.querySelectorAll(".job-row")) {
     const log = row.querySelector(".job-log");
-    const was = scrolls.get(id);
+    const was = scrolls.get(row.dataset.job);
     if (log && was) log.scrollTop = was.end ? log.scrollHeight : was.top;
     else if (log) log.scrollTop = log.scrollHeight;
   }
