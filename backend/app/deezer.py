@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Optional
 
 import httpx
 
-from .catalog_base import MATCH_THRESHOLD, CatalogError, norm, sim
+from .catalog_base import MATCH_THRESHOLD, CatalogError, background, norm, sim
 from .paths import CONFIG_DIR
 
 API = "https://api.deezer.com"
@@ -24,6 +24,7 @@ CACHE_TTL = 6 * 3600
 # Deezer's public API allows 50 requests per 5 seconds and answers "Quota limit exceeded" past
 # that. Let a burst of requests through at once and only wait when the window is used up.
 QUOTA, QUOTA_WINDOW = 45, 5.0
+BACKGROUND_QUOTA = 30  # background work (monitor, library check) leaves the rest for searches
 ISRC_CACHE_PATH = CONFIG_DIR / "deezer_isrc.json"
 ISRC_CACHE_MAX = 50_000
 
@@ -41,7 +42,9 @@ class Deezer:
     def __init__(self) -> None:
         self._cache: dict[str, tuple[float, Any]] = {}
         self._gate = asyncio.Semaphore(8)
+        self._gate_bg = asyncio.Semaphore(4)
         self._pace = asyncio.Lock()
+        self._pace_bg = asyncio.Lock()
         self._starts: collections.deque[float] = collections.deque()
         self._http: Optional[httpx.AsyncClient] = None
         self._http_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -61,23 +64,26 @@ class Deezer:
         return self._http
 
     async def _slot(self) -> None:
-        """Wait until starting another request keeps us inside Deezer's quota."""
-        async with self._pace:
+        """Wait until starting another request keeps us inside Deezer's quota. Background work
+        only uses part of it and queues separately, so a search never waits behind it."""
+        bg = background.get()
+        cap = BACKGROUND_QUOTA if bg else QUOTA
+        async with (self._pace_bg if bg else self._pace):
             while True:
                 now = time.monotonic()
                 while self._starts and now - self._starts[0] >= QUOTA_WINDOW:
                     self._starts.popleft()
-                if len(self._starts) < QUOTA:
+                if len(self._starts) < cap:
                     self._starts.append(now)
                     return
-                await asyncio.sleep(QUOTA_WINDOW - (now - self._starts[0]) + 0.02)
+                await asyncio.sleep(self._starts[len(self._starts) - cap] + QUOTA_WINDOW - now + 0.02)
 
     async def get(self, path: str, params: Optional[dict] = None) -> dict:
         ck = f"{path}?{sorted((params or {}).items())}"
         hit = self._cache.get(ck)
         if hit and time.monotonic() - hit[0] < CACHE_TTL:
             return hit[1]
-        async with self._gate:
+        async with (self._gate_bg if background.get() else self._gate):
             await self._slot()
             try:
                 r = await self._client().get(f"{API}{path}", params=params)

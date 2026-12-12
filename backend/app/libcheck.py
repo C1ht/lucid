@@ -18,6 +18,7 @@ import mutagen
 
 from . import config_store, lastfm, library, navidrome, spotify
 from .browse import BrowseError
+from .catalog_base import background
 from .tagging.staging import AUDIO_EXTS
 
 DISCOGRAPHY_LIMIT = 300  # a scan needs the whole catalogue, not the first page
@@ -131,6 +132,7 @@ async def _check_artist(name: str, albums: list[str], years: Optional[list[str]]
 
 
 async def _run(only: Optional[str] = None) -> None:
+    background.set(True)  # its own task: searches go ahead of its catalogue lookups
     try:
         settings = config_store.load_settings()
         root = config_store.resolve_download_folder(settings)

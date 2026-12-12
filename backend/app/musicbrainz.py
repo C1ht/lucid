@@ -16,7 +16,7 @@ from urllib.parse import quote
 import httpx
 
 from . import deezer, lastfm
-from .catalog_base import CatalogError, norm, sim
+from .catalog_base import CatalogError, background, norm, sim
 
 API = "https://musicbrainz.org/ws/2"
 UA = "Lucid/1.0 (+https://github.com/C1ht/lucid)"
@@ -49,7 +49,11 @@ def _cover(rg_id: str, big: bool) -> str:
 
 class MusicBrainz:
     def __init__(self) -> None:
-        self._lock = asyncio.Lock()
+        # One request at a time, a second apart (MusicBrainz's rule). Requests someone is waiting
+        # on go first; background work (monitor, library check) takes the gaps.
+        self._turn = asyncio.Condition()
+        self._busy = False
+        self._waiting_fg = 0
         self._last = 0.0
         self._cache: dict[str, tuple[float, Any]] = {}
         self._http: Optional[httpx.AsyncClient] = None
@@ -63,17 +67,35 @@ class MusicBrainz:
             self._http_loop = loop
         return self._http
 
+    async def _acquire(self) -> None:
+        bg = background.get()
+        async with self._turn:
+            if not bg:
+                self._waiting_fg += 1
+            try:
+                await self._turn.wait_for(lambda: not self._busy and (not bg or self._waiting_fg == 0))
+            finally:
+                if not bg:
+                    self._waiting_fg -= 1
+            self._busy = True
+
+    async def _release(self) -> None:
+        async with self._turn:
+            self._busy = False
+            self._turn.notify_all()
+
     async def get(self, path: str, params: Optional[dict] = None) -> dict:
         params = {**(params or {}), "fmt": "json"}
         ck = f"{path}?{sorted(params.items())}"
         hit = self._cache.get(ck)
         if hit and time.monotonic() - hit[0] < CACHE_TTL:
             return hit[1]
-        async with self._lock:
+        await self._acquire()
+        try:
             hit = self._cache.get(ck)
             if hit and time.monotonic() - hit[0] < CACHE_TTL:
                 return hit[1]
-            for attempt in range(4):
+            for attempt in range(6):
                 # MusicBrainz allows one request a second: space the starts, not the gaps between
                 # one answer and the next request (that wasted a whole round trip each time).
                 wait = self._last + 1.1 - time.monotonic()
@@ -85,19 +107,24 @@ class MusicBrainz:
                 except httpx.HTTPError as exc:
                     raise CatalogError(f"Couldn't reach MusicBrainz ({type(exc).__name__}).") from exc
                 if r.status_code in (429, 503):
-                    await asyncio.sleep(2 * (attempt + 1))  # asked to slow down
+                    # Usually its servers being overloaded, not us going too fast: one try in
+                    # several fails. Try again at a gently growing pace rather than waiting
+                    # seconds each time, which made a search take minutes.
+                    await asyncio.sleep(0.4 * (attempt + 1))
                     continue
                 break
             else:
                 raise CatalogError("MusicBrainz is busy right now. Try again in a moment.")
+        finally:
+            await self._release()
         if r.status_code == 404:
             raise CatalogError("Not found on MusicBrainz.")
         if r.status_code != 200:
             raise CatalogError(f"MusicBrainz error {r.status_code}.")
         data = r.json()
         self._cache[ck] = (time.monotonic(), data)
-        if len(self._cache) > 400:
-            for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:100]:
+        if len(self._cache) > 2000:
+            for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:400]:
                 self._cache.pop(k, None)
         return data
 

@@ -19,6 +19,7 @@ from . import paths
 from .library import downloaded_ids
 from . import sources, spotify
 from .browse import BrowseError
+from .catalog_base import background
 from .jobs import INTERRUPTED, manager
 
 TICK_SECONDS = 30
@@ -177,12 +178,15 @@ class Monitor:
     async def _safe_check(self, entry: dict) -> None:
         """One artist's trouble (a timeout, an odd reply) is shown on its row, and never stops
         the others or leaves a check that silently did nothing."""
+        token = background.set(True)  # someone's search goes ahead of these lookups
         try:
             await self._check_artist(entry)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             entry["last_error"] = f"Check failed: {exc or type(exc).__name__}. Will retry at the next check."
+        finally:
+            background.reset(token)
 
     def _forget_failed(self, entry: dict) -> None:
         """Let releases whose download failed (or was interrupted) be tried again."""

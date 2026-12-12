@@ -1,5 +1,6 @@
 """Shared pieces for the reference catalogues (MusicBrainz, Spotify)."""
 
+import contextvars
 import difflib
 import re
 import unicodedata
@@ -11,6 +12,11 @@ class CatalogError(Exception):
 
 
 MATCH_THRESHOLD = 0.86
+
+# Set (inside a task) by work nobody is waiting on, such as the release monitor and the library
+# check. Catalogue clients let someone's search go ahead of it in their request queues; tasks
+# started from there inherit it.
+background: contextvars.ContextVar[bool] = contextvars.ContextVar("catalogue_background", default=False)
 
 _PAREN = re.compile(r"[\(\[][^)\]]*[\)\]]")
 _SUFFIX = re.compile(r"\s+-\s+.*$")
